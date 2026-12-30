@@ -1,0 +1,13 @@
+[package]
+name = "aster-island"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "A desktop Dynamic Island built with CPUI"
+publish = false
+
+[dependencies]
+cpui = "=0.4.3"
+
+[dev-dependencies]
+cpui-test = "=0.4.3"
