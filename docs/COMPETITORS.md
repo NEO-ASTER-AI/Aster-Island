@@ -41,18 +41,28 @@
 
 ## 本轮选择的功能
 
-对照竞品交集后，本轮（不接系统媒体、不加 `cpui-desktop`）只做低风险、跨平台共享的核心交互：
+交互基线轮建立了跨平台共享的悬浮交互（仍不加 `cpui-desktop`）：
 
 1. **统一悬停预览与点击锁定状态机**：300 ms 悬停展开未锁定预览、400 ms 移出仅收起未锁定预览、点击 `Expand` 锁定、`Collapse`/`Esc` 收起并解锁；用 `ui.elapsed()` + `request_repaint_after` 按需唤醒，稳态不空转。对应 NotchNook / Alcove / boring.notch 的悬停与预览防丢上下文共性。
-2. **文本缩放自适应与紧凑文本按钮**：窗口宽高默认随 `ui.theme().text_scale` 缩放，避免 Windows 辅助功能文本放大裁切；小 `work_area` 放不下放大内容时以同一 `fit` 缩小窗口并用 CPUI `scale(fit)` 缩放内容（保持 `TextScale::System`），保证右侧操作不越出屏幕；紧凑态改用可见短文本按钮去掉窗内 tooltip 遮挡。
-3. **键盘焦点闭环与不抢启动焦点**：`focused(false)`，显式展开/收起后焦点落在 `Collapse`/`Expand` 替代按钮上，支持 Tab+Enter 立即反向操作和 Esc；紧凑/展开视图以独立 `ui.key` 隔离控件 ID，避免悬停自动预览把焦点从 `Pause` 偷换到 `Collapse` 或反向。
-4. **窗口同步缓存修正**：尺寸与工作区位置缓存分离，`work_area` 变化或目标尺寸变化即重定位；考虑到 macOS `setContentSize` 保持左下角不动，发出 resize 的次帧保持位置缓存未确认并补发一次定位，随后稳态零重复请求；`window_monitor` 为 `None` 时清掉已确认位置缓存，`Some(A) → None → Some(A)` 恢复后重新补定位。macOS 原生位置最终落点仍需真机验收。
+2. **文本缩放自适应与紧凑文本按钮**：窗口宽高默认随 `ui.theme().text_scale` 缩放，避免 Windows 辅助功能文本放大裁切；小 `work_area` 放不下放大内容时以同一 `fit` 缩小窗口并用 CPUI `scale(fit)` 缩放内容（保持 `TextScale::System`），保证右侧操作不越出屏幕；紧凑态使用可见短文本按钮去掉窗内 tooltip 遮挡。
+3. **键盘焦点闭环与不抢启动焦点**：`focused(false)`，显式展开/收起后焦点落在 `Collapse`/`Expand` 替代按钮上，支持 Tab+Enter 立即反向操作和 Esc；紧凑/展开视图以独立 `ui.key` 隔离控件 ID。
+4. **窗口同步缓存修正**：尺寸与工作区位置缓存分离，`work_area` 变化或目标尺寸变化即重定位；考虑 macOS `setContentSize` 左下角锚定，在 resize 次帧补定位并随后稳态零请求。
+
+**本轮（真实媒体适配第一轮）**在上面交互基线之上接入受限、可降级的真实媒体，替换本地假 `playing` 和固定曲名：
+
+5. **Windows GSMTC（最低 Windows 10 1809）**：用 `windows = "=0.62.2"`（仅 `Media_Control` + `Win32_System_Com`）在专属后台 MTA COM 线程通过 `.join()` 获取并缓存 manager，读取系统 `GetCurrentSession()` 当前会话的标题、艺术家与播放状态，执行当前会话 `TryPlayAsync`/`TryPauseAsync`；不引入 `RoInitialize` 或私有 API。相比 DynamicWin 的桌面 Spotify 字符串检测，GSMTC 面向系统标准会话接口，但本轮只取系统当前一个会话，不提供多播放器会话选择器。
+6. **macOS 严格限定 Music 与 Spotify 的 AppleScript**：只用 `/usr/bin/osascript`，白名单 Music 与 Spotify，在同一脚本先 `is running` 后读取，不启动未运行应用；使用绑定 `app_id` 的显式 `play`/`pause`，脚本内 1 秒超时 + Rust 1.5 秒 `try_wait` 观察阈值与单 worker 串行队列（回收段非绝对硬 deadline，见 MEDIA.md）。这与 NotchNook 的 Apple Music/Spotify 专用路径有交集，但**不承诺** Alcove / boring.notch 所宣传的 system-wide Now Playing、浏览器来源、封面、歌词、进度或随机/循环/切歌控制，也不使用私有 `MediaRemote` / `MediaRemoteAdapter`。
+7. **显式 Connect、非乐观命令与有界降级**：生产默认 `Disconnected` 不轮询；用户显式 `Connect` 才 spawn，且幂等防重。UI 只发 `SetPlaying`/`Refresh`/`Shutdown` 命令、不做本地播放翻转；worker 先 `send` 后 `Waker::wake`、稳态快照去重、命令后补查。macOS 单来源 `-1743` 且另一来源健康时按 `PartialPermissionDenied` 独立降级（跳过缓存的拒绝来源、继续健康来源轮询与控制、footer 提供 `Retry`）；完整 `PermissionDenied`（含控制命令权限拒绝）才清旧曲并让 worker 停靠等 `Refresh`；无会话也禁用 `Play`/清旧曲但不停靠，`CommandFailed` 有真实曲目时保留真实状态与锁定；channel 断开进入 `Stopped` 可重连，`Drop` 关 channel 发 `Shutdown` 且不 `join` 卡 UI。文案只显示固定短状态，不展示原始 stderr。
+
+**验证边界与竞品文章不同的一点**：表内竞品的“已核实”来自官方材料只读核验；本轮 Aster Island 的真实媒体代码只在 Linux 做了离屏 FakePeer/worker 测试及 Windows MSVC、macOS target 交叉编译/clippy，**尚未在 Windows 或 macOS 实机验证媒体读取、Automation 权限或播放控制**，详见 [MEDIA.md](MEDIA.md)。
 
 ## 延后项（本轮明确不做）
 
-- **真实系统媒体会话**：Windows GSMTC、macOS Apple Music/Spotify（Automation 权限）或 MediaRemoteAdapter；需限定来源并提供无权限/无会话降级。
+- **macOS 全系统 Now Playing 与更多来源**：浏览器标签音频、其他播放器和私有 `MediaRemote` / `MediaRemoteAdapter` 仍延后；macOS 当前仅 Music/Spotify。NotchNook/Alcove/boring.notch 的“跟随任意来源/封面/歌词”不在本轮等价承诺内。
+- **多会话选择与更丰富媒体控制/元数据**：Windows 多会话 picker、切歌、随机/循环、音量、封面、进度/时长、歌词和封面色彩可视化延后；同时不引入 WinRT 会话事件订阅以控制复杂度。
+- **权限拒绝后的后台慢速自动复查**：本轮完整权限拒绝停靠等待用户 `Retry`（`Refresh`），部分权限下被拒来源缓存也只由 `Refresh` 重新探测，不做 30–60 秒后台复查；后续若引入需评估系统弹窗与唤醒成本。
 - **文件托盘 / Shelf**：先做不会误删用户原文件的引用/暂存语义设计，明确退出后保留策略，不承诺跨平台 AirDrop。
 - **系统通知、实时活动平台与快捷控制（音量/亮度 HUD）**：权限、隐私与私有 API 风险高，不纳入近期原型。
 - **多显示器选择 UI、全屏自动隐藏/避让策略、托盘图标与全局快捷键**：全局热键需 `cpui-desktop`，托盘/全屏隐藏需原生窗口策略与实机验证。
 - **原生刘海贴合与更高窗口层级**：如未来要嵌入刘海或参与全屏 Space，需专门的 macOS 窗口层级/刘海几何方案，不宣传为普通 CPUI 置顶天然具备的能力。
-- **VoiceOver / UIA 实机无障碍认证**：当前仅通过 CPUI 角色与几何测试，实机读屏、焦点可见性与键盘路径仍需专门验收。
+- **VoiceOver / UIA 与媒体实机验收**：当前媒体仅通过离屏假 peer/worker 测试和交叉编译；实机媒体行为、权限弹窗、读屏与焦点可见性均需专门验收。

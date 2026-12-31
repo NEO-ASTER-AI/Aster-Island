@@ -1,8 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod media;
+
 use std::time::Duration;
 
 use cpui::{App, Appearance, Color, IconName as I, Key, Options, Rect, Ui};
+use media::{MediaBridge, MediaIssue, MediaPhase};
 
 const COMPACT_SIZE: (f32, f32) = (320.0, 60.0);
 const EXPANDED_SIZE: (f32, f32) = (380.0, 240.0);
@@ -22,32 +25,40 @@ enum FocusTarget {
 struct Island {
     expanded: bool,
     locked: bool,
-    playing: bool,
     hovered: bool,
     hover_started: Option<Duration>,
     left_at: Option<Duration>,
     pending_focus: Option<FocusTarget>,
     applied_size: Option<(f32, f32)>,
     applied_work_area: Option<AreaKey>,
+    media: MediaBridge,
 }
 
 impl Default for Island {
     fn default() -> Self {
+        Self::with_media(MediaBridge::default())
+    }
+}
+
+impl Island {
+    fn with_media(media: MediaBridge) -> Self {
         Self {
             expanded: false,
             locked: false,
-            playing: true,
             hovered: false,
             hover_started: None,
             left_at: None,
             pending_focus: None,
             applied_size: None,
             applied_work_area: None,
+            media,
         }
     }
-}
 
-impl Island {
+    fn with_media_factory(factory: media::SourceFactory) -> Self {
+        Self::with_media(MediaBridge::with_factory(factory))
+    }
+
     fn size(&self, text_scale: f32) -> (f32, f32) {
         island_size(self.expanded, text_scale)
     }
@@ -137,6 +148,7 @@ impl Island {
     }
 
     fn frame(&mut self, ui: &mut Ui<'_>, work_area: Option<Rect>) {
+        self.media.poll();
         let now = ui.elapsed();
         self.tick_timers(now);
         if self.expanded && ui.take_key(Key::Escape) {
@@ -173,24 +185,199 @@ impl Island {
         self.schedule_hover_wakeup(ui, now);
     }
 
+    fn is_playing(&self) -> bool {
+        self.media.track().is_some_and(|track| track.playing)
+    }
+
+    fn can_control_playback(&self) -> bool {
+        self.media.phase() == MediaPhase::Connected
+            && self.media.track().is_some()
+            && !matches!(
+                self.media.issue(),
+                Some(
+                    MediaIssue::PermissionDenied
+                        | MediaIssue::Unavailable
+                        | MediaIssue::WorkerStopped
+                )
+            )
+    }
+
+    fn shows_connect(&self) -> bool {
+        matches!(
+            self.media.phase(),
+            MediaPhase::Disconnected | MediaPhase::Stopped
+        )
+    }
+
+    fn can_retry(&self) -> bool {
+        self.media.phase() == MediaPhase::Connected
+            && matches!(
+                self.media.issue(),
+                Some(
+                    MediaIssue::PermissionDenied
+                        | MediaIssue::PartialPermissionDenied
+                        | MediaIssue::Unavailable
+                        | MediaIssue::CommandFailed
+                )
+            )
+    }
+
+    fn empty_state_title(&self) -> &'static str {
+        if self.media.issue() == Some(MediaIssue::PermissionDenied) {
+            return "Permission needed";
+        }
+        match self.media.phase() {
+            MediaPhase::Disconnected => "Not connected",
+            MediaPhase::Connecting => "Connecting…",
+            MediaPhase::Stopped => "Media stopped",
+            MediaPhase::Connected => match self.media.issue() {
+                Some(MediaIssue::Unavailable) => "Media unavailable",
+                Some(MediaIssue::CommandFailed) => "Command failed",
+                _ => "No session",
+            },
+        }
+    }
+
+    fn display_title(&self) -> &str {
+        if self.media.issue() == Some(MediaIssue::PermissionDenied) {
+            return "Permission needed";
+        }
+        if let Some(track) = self.media.track() {
+            if track.title.is_empty() {
+                "Untitled"
+            } else {
+                &track.title
+            }
+        } else {
+            self.empty_state_title()
+        }
+    }
+
+    fn compact_status(&self) -> &str {
+        match self.media.phase() {
+            MediaPhase::Disconnected => "Connect media",
+            MediaPhase::Connecting => "Connecting…",
+            MediaPhase::Stopped => "Worker stopped",
+            MediaPhase::Connected => match self.media.issue() {
+                Some(MediaIssue::PermissionDenied) => "Automation needed",
+                Some(MediaIssue::Unavailable) => "Unavailable",
+                Some(MediaIssue::CommandFailed) if self.media.track().is_none() => {
+                    "Playback command rejected"
+                }
+                _ => {
+                    if let Some(track) = self.media.track() {
+                        if track.playing {
+                            "Now playing"
+                        } else {
+                            "Paused"
+                        }
+                    } else {
+                        "No active session"
+                    }
+                }
+            },
+        }
+    }
+
+    fn expanded_secondary_text(&self) -> String {
+        if let Some(track) = self.media.track() {
+            if track.artist.is_empty() {
+                "Unknown artist".to_owned()
+            } else {
+                track.artist.clone()
+            }
+        } else {
+            self.compact_status().to_owned()
+        }
+    }
+
+    fn playback_state_label(&self) -> Option<&'static str> {
+        self.media
+            .track()
+            .map(|track| if track.playing { "Playing" } else { "Paused" })
+    }
+
+    fn footer_status(&self) -> String {
+        if matches!(
+            self.media.issue(),
+            Some(MediaIssue::PermissionDenied | MediaIssue::PartialPermissionDenied)
+        ) {
+            return "Automation permission needed".to_owned();
+        }
+        match self.media.phase() {
+            MediaPhase::Disconnected => "Media disconnected".to_owned(),
+            MediaPhase::Connecting => "Connecting to media".to_owned(),
+            MediaPhase::Stopped => "Media worker stopped".to_owned(),
+            MediaPhase::Connected => match self.media.issue() {
+                Some(MediaIssue::CommandFailed) => "Playback command failed".to_owned(),
+                Some(MediaIssue::Unavailable) => "Media temporarily unavailable".to_owned(),
+                Some(MediaIssue::WorkerStopped) => "Media worker stopped".to_owned(),
+                Some(MediaIssue::PermissionDenied | MediaIssue::PartialPermissionDenied) => {
+                    "Automation permission needed".to_owned()
+                }
+                None => match self.media.track() {
+                    Some(track) => format!("Connected · {}", track.source_label),
+                    None => "No active media session".to_owned(),
+                },
+            },
+        }
+    }
+
+    fn action_button(&mut self, ui: &mut Ui<'_>, compact: bool) {
+        if self.shows_connect() {
+            if compact {
+                if ui.button("Connect").small().ghost().clicked() {
+                    let waker = ui.waker();
+                    self.media.connect(waker);
+                }
+            } else if ui.button("Connect").primary().w_fill().clicked() {
+                let waker = ui.waker();
+                self.media.connect(waker);
+            }
+            return;
+        }
+
+        let playing = self.is_playing();
+        let label = if playing { "Pause" } else { "Play" };
+        let disabled = !self.can_control_playback();
+        let clicked = if compact {
+            ui.button(label)
+                .small()
+                .ghost()
+                .disabled(disabled)
+                .clicked()
+        } else {
+            let icon = if playing { I::Pause } else { I::Play };
+            ui.button(label)
+                .icon(icon)
+                .primary()
+                .w_fill()
+                .disabled(disabled)
+                .clicked()
+        };
+        if clicked {
+            self.media.set_playing(!playing);
+        }
+    }
+
     fn compact_view(&mut self, ui: &mut Ui<'_>) {
-        ui.row().fill().gap(10).items_center().children(|ui| {
+        const TEXT_WIDTH: f32 = 96.0;
+        ui.row().fill().gap(8).items_center().children(|ui| {
             artwork(ui, 34.0);
-            ui.column().gap(1).children(|ui| {
-                ui.text("Midnight City").text_sm().font_semibold();
-                ui.text(if self.playing {
-                    "Now playing"
-                } else {
-                    "Paused"
-                })
-                .text_sm()
-                .muted();
+            ui.column().w(TEXT_WIDTH).gap(1).children(|ui| {
+                ui.text(self.display_title())
+                    .text_sm()
+                    .font_semibold()
+                    .truncate()
+                    .w(TEXT_WIDTH);
+                ui.text(self.compact_status())
+                    .text_sm()
+                    .muted()
+                    .truncate()
+                    .w(TEXT_WIDTH);
             });
             ui.spacer();
-            let playback = if self.playing { "Pause" } else { "Play" };
-            if ui.button(playback).small().ghost().clicked() {
-                self.playing = !self.playing;
-            }
+            self.action_button(ui, true);
             let expand = ui
                 .button("Expand")
                 .icon(I::ChevronDown)
@@ -208,6 +395,7 @@ impl Island {
     }
 
     fn expanded_view(&mut self, ui: &mut Ui<'_>) {
+        const TEXT_WIDTH: f32 = 250.0;
         ui.row().w_fill().items_center().children(|ui| {
             ui.text("Now playing").font_semibold();
             ui.spacer();
@@ -225,31 +413,39 @@ impl Island {
                 self.collapse_and_unlock();
             }
         });
-        ui.row().gap(14).items_center().children(|ui| {
+        ui.row().w_fill().gap(14).items_center().children(|ui| {
             artwork(ui, 64.0);
-            ui.column().gap(4).children(|ui| {
-                ui.text("Midnight City").font_semibold();
-                ui.text("M83").text_sm().muted();
-                ui.text(if self.playing { "Playing" } else { "Paused" })
+            ui.column().w(TEXT_WIDTH).gap(4).children(|ui| {
+                ui.text(self.display_title())
+                    .font_semibold()
+                    .truncate()
+                    .w(TEXT_WIDTH);
+                ui.text(self.expanded_secondary_text())
                     .text_sm()
-                    .text_color(Color::hex(ACCENT));
+                    .muted()
+                    .truncate()
+                    .w(TEXT_WIDTH);
+                if let Some(state_label) = self.playback_state_label() {
+                    ui.text(state_label)
+                        .text_sm()
+                        .text_color(Color::hex(ACCENT))
+                        .truncate()
+                        .w(TEXT_WIDTH);
+                }
             });
         });
-        ui.text("Demo activity · local state only")
-            .text_sm()
-            .muted();
-        ui.row().w_fill().gap(8).children(|ui| {
-            let playback = if self.playing { "Pause" } else { "Play" };
-            let playback_icon = if self.playing { I::Pause } else { I::Play };
-            if ui
-                .button(playback)
-                .icon(playback_icon)
-                .primary()
-                .w_fill()
-                .clicked()
-            {
-                self.playing = !self.playing;
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.text(self.footer_status())
+                .text_sm()
+                .muted()
+                .truncate()
+                .w_fill();
+            if self.can_retry() && ui.button("Retry").small().ghost().clicked() {
+                self.media.retry();
             }
+        });
+        ui.row().w_fill().gap(8).children(|ui| {
+            self.action_button(ui, false);
             if ui.button("Quit").ghost().clicked() {
                 ui.close_window();
             }
@@ -261,6 +457,13 @@ impl App for Island {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         let work_area = ui.window_monitor().map(|monitor| monitor.work_area);
         self.frame(ui, work_area);
+    }
+
+    fn update(&mut self, app: &mut cpui::AppControl<'_>) {
+        self.media.poll();
+        if app.windows().is_empty() {
+            app.quit();
+        }
     }
 }
 
@@ -367,13 +570,100 @@ fn options() -> Options {
 }
 
 fn main() -> Result<(), cpui::Error> {
-    cpui::run(options(), Island::default())
+    cpui::run(
+        options(),
+        Island::with_media_factory(media::platform_factory()),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use cpui_test::{Harness, Role, Setup};
+    use media::{MediaCommand, MediaSnapshot, SourceFactory, TrackInfo, WorkerLauncher};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::{Receiver, Sender};
+
+    const FIXTURE_APP_ID: &str = "com.fixture.player";
+
+    struct FakePeer {
+        cmd_rx: Option<Receiver<MediaCommand>>,
+        snap_tx: Option<Sender<MediaSnapshot>>,
+    }
+
+    impl FakePeer {
+        fn emit(&self, track: Option<TrackInfo>, issue: Option<MediaIssue>) {
+            self.snap_tx
+                .as_ref()
+                .expect("fake event sender alive")
+                .send(MediaSnapshot { track, issue })
+                .expect("island event receiver alive");
+        }
+
+        fn commands(&self) -> Vec<MediaCommand> {
+            self.cmd_rx
+                .as_ref()
+                .expect("fake command receiver alive")
+                .try_iter()
+                .collect()
+        }
+    }
+
+    type PeerSlots = Arc<std::sync::Mutex<Vec<FakePeer>>>;
+
+    fn capturing_media_bridge() -> (MediaBridge, PeerSlots, Arc<AtomicUsize>) {
+        let slots: PeerSlots = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let launcher_slots = slots.clone();
+        let launches = Arc::new(AtomicUsize::new(0));
+        let launcher_count = launches.clone();
+        let launcher: WorkerLauncher = Arc::new(
+            move |_factory: SourceFactory, cmd_rx, evt_tx, _waker: cpui::Waker| {
+                launcher_count.fetch_add(1, Ordering::SeqCst);
+                launcher_slots
+                    .lock()
+                    .expect("peer slots lock")
+                    .push(FakePeer {
+                        cmd_rx: Some(cmd_rx),
+                        snap_tx: Some(evt_tx),
+                    });
+                true
+            },
+        );
+        (MediaBridge::with_test_launcher(launcher), slots, launches)
+    }
+
+    fn next_peer(slots: &PeerSlots) -> FakePeer {
+        slots.lock().expect("peer slots lock").remove(0)
+    }
+
+    fn sample_track(title: &str, artist: &str, playing: bool) -> TrackInfo {
+        TrackInfo {
+            app_id: FIXTURE_APP_ID.to_owned(),
+            title: title.to_owned(),
+            artist: artist.to_owned(),
+            playing,
+            source_label: "Fixture".to_owned(),
+        }
+    }
+
+    fn fixture_island(track: TrackInfo) -> (Island, FakePeer) {
+        let (bridge, slots, launches) = capturing_media_bridge();
+        let mut island = Island::with_media(bridge);
+        island.media.connect(cpui::Waker::new(|| {}));
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        let peer = next_peer(&slots);
+        peer.emit(Some(track), None);
+        (island, peer)
+    }
+
+    fn connected_harness(track: TrackInfo) -> (Harness<Island>, FakePeer) {
+        let (island, peer) = fixture_island(track);
+        let mut window = Harness::with(Setup::new().size(COMPACT_SIZE.0, COMPACT_SIZE.1), island);
+        window.frame();
+        assert_eq!(window.app.media.phase(), MediaPhase::Connected);
+        (window, peer)
+    }
 
     #[test]
     fn window_is_a_topmost_transparent_overlay() {
@@ -403,14 +693,12 @@ mod tests {
         let area_a = Rect::new(0.0, 0.0, 1920.0, 1040.0);
         let size = (320.0, 60.0);
 
-        // Missing monitor: resize is applied, position must stay unapplied.
         let first = plan_window_sync(size, None, None, None);
         assert_eq!(first.set_size, Some(size));
         assert_eq!(first.set_position, None);
         assert_eq!(first.applied_size, Some(size));
         assert_eq!(first.applied_work_area, None);
 
-        // Monitor appears with unchanged size: position is still sent once.
         let retry = plan_window_sync(
             size,
             Some(area_a),
@@ -420,7 +708,6 @@ mod tests {
         assert_eq!(retry.set_size, None);
         assert_eq!(retry.set_position, Some((800.0, 12.0)));
 
-        // Steady state: neither resize nor move.
         let idle = plan_window_sync(
             size,
             Some(area_a),
@@ -430,7 +717,6 @@ mod tests {
         assert_eq!(idle.set_size, None);
         assert_eq!(idle.set_position, None);
 
-        // Work area changes with the same window size (taskbar moved to top).
         let area_b = Rect::new(0.0, 48.0, 1920.0, 992.0);
         let moved_work_area = plan_window_sync(
             size,
@@ -441,7 +727,6 @@ mod tests {
         assert_eq!(moved_work_area.set_size, None);
         assert_eq!(moved_work_area.set_position, Some((800.0, 60.0)));
 
-        // Different monitor origin at the same size.
         let area_c = Rect::new(1920.0, 0.0, 1920.0, 1040.0);
         let moved_monitor = plan_window_sync(
             size,
@@ -452,8 +737,6 @@ mod tests {
         assert_eq!(moved_monitor.set_size, None);
         assert_eq!(moved_monitor.set_position, Some((2720.0, 12.0)));
 
-        // Target size changes on the same work area: position on the resize frame and
-        // again on the next frame, then settle without further requests.
         let expanded = (380.0, 240.0);
         let resized = plan_window_sync(
             expanded,
@@ -490,7 +773,6 @@ mod tests {
         assert_eq!(settled.set_position, None);
         assert_eq!(settled.applied_work_area, after_resize.applied_work_area);
 
-        // Collapse (shrink) follows the same resize -> reposition -> idle sequence.
         let collapsed = plan_window_sync(
             size,
             Some(area_c),
@@ -499,6 +781,7 @@ mod tests {
         );
         assert_eq!(collapsed.set_size, Some(size));
         assert_eq!(collapsed.set_position, Some((2720.0, 12.0)));
+        assert_eq!(collapsed.applied_size, Some(size));
         assert_eq!(collapsed.applied_work_area, None);
         let collapsed_next = plan_window_sync(
             size,
@@ -563,23 +846,27 @@ mod tests {
     }
 
     #[test]
-    fn playback_expand_collapse_and_quit_work() {
+    fn expand_collapse_and_quit_work() {
         let mut window = Harness::with(
             Setup::new().size(COMPACT_SIZE.0, COMPACT_SIZE.1),
             Island::default(),
         );
         assert_eq!(window.output().window_size, Some(COMPACT_SIZE));
-
-        window.click(Role::Button, "Pause");
-        assert!(!window.app.playing);
-        window.click(Role::Button, "Play");
-        assert!(window.app.playing);
+        assert_eq!(window.app.media.phase(), MediaPhase::Disconnected);
+        assert_eq!(
+            window.all(Role::Button)[0].name(),
+            Some("Connect"),
+            "Disconnected compact view leads with Connect"
+        );
+        assert!(window.find(Role::Button, "Play").is_none());
+        assert!(window.find(Role::Button, "Pause").is_none());
 
         let output = window.click(Role::Button, "Expand");
         assert_eq!(output.window_size, Some(island_size(true, 1.0)));
         assert!(window.app.expanded);
         assert!(window.app.locked);
         assert_eq!(focused_name(&window).as_deref(), Some("Collapse"));
+        assert!(window.find(Role::Button, "Connect").is_some());
         window.resize(output.window_size.unwrap().0, output.window_size.unwrap().1);
 
         let output = window.click(Role::Button, "Collapse");
@@ -592,6 +879,46 @@ mod tests {
         window.click(Role::Button, "Expand");
         window.resize(EXPANDED_SIZE.0, EXPANDED_SIZE.1);
         assert!(window.click(Role::Button, "Quit").close_window);
+    }
+
+    #[test]
+    fn play_pause_sends_commands_and_applies_snapshots_without_optimistic_flip() {
+        let track = sample_track("Fixture Track", "Fixture Artist", true);
+        let (mut window, peer) = connected_harness(track);
+
+        window.click(Role::Button, "Pause");
+        assert!(
+            window.app.is_playing(),
+            "UI must not optimistically flip state"
+        );
+        assert!(window.find(Role::Button, "Pause").is_some());
+        let commands = peer.commands();
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [MediaCommand::SetPlaying { app_id, playing: false }] if app_id == FIXTURE_APP_ID
+            ),
+            "expected one bound pause command, got {commands:?}"
+        );
+
+        peer.emit(
+            Some(sample_track("Fixture Track", "Fixture Artist", false)),
+            None,
+        );
+        window.frame();
+        assert!(!window.app.is_playing());
+        assert!(window.find(Role::Button, "Play").is_some());
+
+        window.click(Role::Button, "Play");
+        assert!(!window.app.is_playing());
+        assert_eq!(peer.commands().len(), 1);
+        peer.emit(
+            Some(sample_track("Fixture Track", "Fixture Artist", true)),
+            None,
+        );
+        window.frame();
+        assert!(window.app.is_playing());
+        assert!(window.find(Role::Button, "Pause").is_some());
     }
 
     fn focused_name(window: &Harness<Island>) -> Option<String> {
@@ -628,14 +955,12 @@ mod tests {
             Island::default(),
         );
 
-        // A brief hover shorter than 300ms never opens a preview.
         window.move_to((20.0, 30.0));
         window.advance(Duration::from_millis(200));
         window.leave();
         window.advance(Duration::from_millis(600));
         assert!(!window.app.expanded);
 
-        // Hover for 299ms stays compact, 300ms opens an unlocked preview.
         window.move_to((20.0, 30.0));
         window.advance(Duration::from_millis(299));
         assert!(!window.app.expanded);
@@ -644,12 +969,10 @@ mod tests {
         assert!(!window.app.locked);
         assert!(window.find(Role::Button, "Collapse").is_some());
 
-        // Once open with the pointer inside, no timer or continuous repaint spins.
         let settled = window.frame();
         assert!(!settled.repaint);
         assert_eq!(settled.wake, None);
 
-        // Leaving for 399ms keeps the preview open, 400ms closes it.
         let size = window.app.size(1.0);
         window.resize(size.0, size.1);
         window.leave();
@@ -659,7 +982,6 @@ mod tests {
         assert!(!window.app.expanded);
         assert!(window.find(Role::Button, "Expand").is_some());
 
-        // Re-entering before 400ms cancels the pending close.
         window.move_to((20.0, 30.0));
         window.advance(Duration::from_millis(300));
         assert!(window.app.expanded);
@@ -672,10 +994,8 @@ mod tests {
 
     #[test]
     fn locked_preview_survives_leave_and_playback_until_collapse_or_esc() {
-        let mut window = Harness::with(
-            Setup::new().size(COMPACT_SIZE.0, COMPACT_SIZE.1),
-            Island::default(),
-        );
+        let track = sample_track("Fixture Track", "Fixture Artist", true);
+        let (mut window, peer) = connected_harness(track);
         let output = window.click(Role::Button, "Expand");
         assert!(window.app.expanded && window.app.locked);
         let size = output.window_size.unwrap();
@@ -689,27 +1009,30 @@ mod tests {
         assert_eq!(idle.window_size, None);
         assert_eq!(idle.window_position, None);
 
-        // Pause inside the locked panel must not unlock it.
         window.click(Role::Button, "Pause");
-        assert!(!window.app.playing);
+        assert_eq!(peer.commands().len(), 1);
+        assert!(window.app.is_playing(), "pause waits for a worker snapshot");
         assert!(window.app.expanded && window.app.locked);
+        peer.emit(
+            Some(sample_track("Fixture Track", "Fixture Artist", false)),
+            None,
+        );
+        window.frame();
+        assert!(!window.app.is_playing());
         window.leave();
         window.advance(Duration::from_millis(600));
         assert!(window.app.expanded && window.app.locked);
 
-        // Esc collapses and unlocks.
         window.key(Key::Escape);
         assert!(!window.app.expanded);
         assert!(!window.app.locked);
         assert_eq!(focused_name(&window).as_deref(), Some("Expand"));
 
-        // Collapse button also unlocks so a later leave cannot leave it stuck.
         let output = window.click(Role::Button, "Expand");
         window.resize(output.window_size.unwrap().0, output.window_size.unwrap().1);
         window.click(Role::Button, "Collapse");
         assert!(!window.app.expanded && !window.app.locked);
 
-        // Hover-opened preview (unlocked) closes after leave even if playback was toggled.
         window.leave();
         window.move_to((20.0, 30.0));
         window.advance(Duration::from_millis(300));
@@ -721,33 +1044,29 @@ mod tests {
 
     #[test]
     fn auto_hover_preview_does_not_retarget_focus_between_views() {
-        // Compact Pause focused -> auto hover expand must not move focus to Collapse.
-        let mut window = Harness::with(
-            Setup::new().size(COMPACT_SIZE.0, COMPACT_SIZE.1),
-            Island::default(),
-        );
+        let playing_track = sample_track("Fixture Track", "Fixture Artist", true);
+        let (mut window, peer) = connected_harness(playing_track.clone());
         window.key(Key::Tab);
         assert_eq!(focused_name(&window).as_deref(), Some("Pause"));
         window.move_to((20.0, 30.0));
         window.advance(Duration::from_millis(300));
         assert!(window.app.expanded && !window.app.locked);
-        // Focused compact Pause is gone; focus must not silently become Collapse.
         assert_eq!(focused_name(&window), None);
         let size = island_size(true, 1.0);
         window.resize(size.0, size.1);
 
-        // Leaving auto-collapses; the original Pause control regains its own focus id,
-        // never Expand, and Enter only toggles playback.
         window.leave();
         window.advance(Duration::from_millis(400));
         assert!(!window.app.expanded);
         assert_eq!(focused_name(&window).as_deref(), Some("Pause"));
         window.key(Key::Enter);
-        assert!(!window.app.expanded && !window.app.playing);
+        assert!(!window.app.expanded && window.app.is_playing());
+        assert_eq!(peer.commands().len(), 1);
+        peer.emit(Some(playing_track), None);
+        window.frame();
+        assert!(window.app.is_playing());
+        assert_eq!(focused_name(&window).as_deref(), Some("Pause"));
 
-        // Reverse direction: focus Collapse inside an unlocked preview, then leave.
-        // Focus must not transfer to compact Pause/Play (pressing Enter must not play).
-        window.app.playing = true;
         window.move_to((20.0, 30.0));
         window.advance(Duration::from_millis(300));
         assert!(window.app.expanded && !window.app.locked);
@@ -760,15 +1079,14 @@ mod tests {
         assert!(!window.app.expanded);
         assert_eq!(focused_name(&window), None);
         window.key(Key::Enter);
-        assert!(window.app.playing && !window.app.expanded);
+        assert!(window.app.is_playing() && !window.app.expanded);
+        assert!(peer.commands().is_empty());
     }
 
     #[test]
     fn keyboard_focus_follows_expand_and_collapse() {
-        let mut window = Harness::with(
-            Setup::new().size(COMPACT_SIZE.0, COMPACT_SIZE.1),
-            Island::default(),
-        );
+        let track = sample_track("Fixture Track", "Fixture Artist", true);
+        let (mut window, peer) = connected_harness(track);
         window.key(Key::Tab); // Play/Pause
         window.key(Key::Tab); // Expand
         assert_eq!(focused_name(&window).as_deref(), Some("Expand"));
@@ -777,13 +1095,19 @@ mod tests {
         assert!(window.app.expanded && window.app.locked);
         assert_eq!(focused_name(&window).as_deref(), Some("Collapse"));
 
-        window.key(Key::Enter); // Immediately collapse without pressing Tab again.
+        window.key(Key::Enter);
         assert!(!window.app.expanded);
         assert_eq!(focused_name(&window).as_deref(), Some("Expand"));
 
-        // Clicking in the non-activating-at-start window still enables keyboard use.
         window.click(Role::Button, "Pause");
-        assert!(!window.app.playing);
+        assert_eq!(peer.commands().len(), 1);
+        assert!(window.app.is_playing());
+        peer.emit(
+            Some(sample_track("Fixture Track", "Fixture Artist", false)),
+            None,
+        );
+        window.frame();
+        assert!(!window.app.is_playing());
         window.key(Key::Tab);
         assert_eq!(focused_name(&window).as_deref(), Some("Expand"));
         window.key(Key::Enter);
@@ -799,7 +1123,6 @@ mod tests {
         );
         assert_eq!(fit_scale(expanded_225, None), 1.0);
 
-        // 640x480 work area at 225% text scale: width is the limiting axis.
         let small = Rect::new(0.0, 0.0, 640.0, 480.0);
         let small_fit = fit_scale(expanded_225, Some(small));
         assert!(small_fit < 1.0);
@@ -808,7 +1131,6 @@ mod tests {
         assert!(TOP_MARGIN + small_window.1 <= small.h);
         assert!((small_window.0 - 640.0).abs() < 0.01);
 
-        // Compact at 225% is 720 wide and also exceeds 640 without fit.
         let compact_225 = island_size(false, 2.25);
         let compact_fit = fit_scale(compact_225, Some(small));
         assert!(compact_fit < 1.0);
@@ -816,7 +1138,6 @@ mod tests {
         assert!(compact_window.0 <= small.w + 0.01);
         assert!(TOP_MARGIN + compact_window.1 <= small.h);
 
-        // Ultrawide but short (remote desktop / small VM): height constrains fit.
         let short_wide = Rect::new(-1920.0, 25.0, 3440.0, 260.0);
         let short_fit = fit_scale(expanded_225, Some(short_wide));
         assert!((short_fit - (260.0 - TOP_MARGIN) / expanded_225.1).abs() < 1e-5);
@@ -828,7 +1149,6 @@ mod tests {
         assert_eq!(y, short_wide.y + TOP_MARGIN);
         assert!(y + short_window.1 <= short_wide.bottom() + 0.01);
 
-        // Very narrow but tall: width constrains fit.
         let narrow_tall = Rect::new(0.0, 0.0, 300.0, 2000.0);
         let narrow_fit = fit_scale(expanded_225, Some(narrow_tall));
         assert!((narrow_fit - 300.0 / expanded_225.0).abs() < 1e-5);
@@ -851,14 +1171,17 @@ mod tests {
     #[test]
     fn small_work_area_scales_subtree_and_keeps_controls_reachable() {
         let area = Rect::new(0.0, 25.0, 640.0, 480.0);
+        let (island, peer) = fixture_island(sample_track("Fixture Track", "Fixture Artist", true));
         let app = WorkAreaIsland {
-            island: Island::default(),
+            island,
             work_area: area,
         };
         let mut window = Harness::with(Setup::new().size(640, 480), app);
         window.ctx.set_system_text_scale(2.25);
-        let compact_out = window.frame();
-        let compact_size = compact_out.window_size.expect("compact resize");
+        let first = window.frame();
+        let compact_size = first
+            .window_size
+            .unwrap_or_else(|| window.app.island.size(2.25));
         window.resize(compact_size.0, compact_size.1);
 
         let compact_rects: Vec<Rect> = window
@@ -866,15 +1189,20 @@ mod tests {
             .iter()
             .map(|b| b.rect())
             .chain([
-                window.get(Role::Label, "Midnight City").rect(),
+                window.get(Role::Label, "Fixture Track").rect(),
                 window.get(Role::Label, "Now playing").rect(),
             ])
             .collect();
         assert_rects_inside_and_disjoint("scaled compact", compact_size, &compact_rects);
 
-        // Hit-testing inside the scaled subtree must still hit the intended buttons.
         window.click(Role::Button, "Pause");
-        assert!(!window.app.island.playing);
+        assert!(window.app.island.is_playing());
+        peer.emit(
+            Some(sample_track("Fixture Track", "Fixture Artist", false)),
+            None,
+        );
+        window.frame();
+        assert!(!window.app.island.is_playing());
         let expanded_out = window.click(Role::Button, "Expand");
         let expanded_size = expanded_out.window_size.expect("expanded resize");
         assert!(expanded_size.0 <= area.w + 0.01);
@@ -887,12 +1215,10 @@ mod tests {
             .map(|b| b.rect())
             .chain([
                 window.get(Role::Label, "Now playing").rect(),
-                window.get(Role::Label, "Midnight City").rect(),
-                window.get(Role::Label, "M83").rect(),
+                window.get(Role::Label, "Fixture Track").rect(),
+                window.get(Role::Label, "Fixture Artist").rect(),
                 window.get(Role::Label, "Paused").rect(),
-                window
-                    .get(Role::Label, "Demo activity · local state only")
-                    .rect(),
+                window.get(Role::Label, "Connected · Fixture").rect(),
             ])
             .collect();
         assert_rects_inside_and_disjoint("scaled expanded", expanded_size, &expanded_rects);
@@ -901,13 +1227,17 @@ mod tests {
         }
 
         window.click(Role::Button, "Play");
-        assert!(window.app.island.playing);
+        peer.emit(
+            Some(sample_track("Fixture Track", "Fixture Artist", true)),
+            None,
+        );
+        window.frame();
+        assert!(window.app.island.is_playing());
         let collapsed_out = window.click(Role::Button, "Collapse");
         assert!(!window.app.island.expanded && !window.app.island.locked);
         let collapsed_size = collapsed_out.window_size.unwrap();
         window.resize(collapsed_size.0, collapsed_size.1);
 
-        // Steady state issues no further size or position requests.
         let idle = window.frame();
         assert_eq!(idle.window_size, None);
         assert_eq!(idle.window_position, None);
@@ -916,23 +1246,22 @@ mod tests {
     #[test]
     fn controls_and_labels_stay_inside_window_at_supported_text_scales() {
         for scale in [1.0, 1.5, 2.0, 2.25] {
-            let mut window = Harness::with(
-                Setup::new().size(COMPACT_SIZE.0, COMPACT_SIZE.1),
-                Island::default(),
-            );
+            let track = sample_track("Fixture Track", "Fixture Artist", true);
+            let (mut window, peer) = connected_harness(track);
             window.ctx.set_system_text_scale(scale);
             window.frame();
-            let compact_out = window.output().window_size;
-            let compact_size = compact_out.unwrap_or_else(|| island_size(false, scale));
+            let compact_size = window
+                .output()
+                .window_size
+                .unwrap_or_else(|| island_size(false, scale));
             assert_eq!(compact_size, island_size(false, scale));
             window.resize(compact_size.0, compact_size.1);
 
             let mut compact_rects: Vec<Rect> =
                 window.all(Role::Button).iter().map(|b| b.rect()).collect();
             assert_eq!(compact_rects.len(), 2);
-            for label in ["Midnight City", "Now playing"] {
-                let label_rect = window.get(Role::Label, label).rect();
-                compact_rects.push(label_rect);
+            for label in ["Fixture Track", "Now playing"] {
+                compact_rects.push(window.get(Role::Label, label).rect());
             }
             assert_rects_inside_and_disjoint(
                 &format!("compact scale {scale}"),
@@ -940,7 +1269,6 @@ mod tests {
                 &compact_rects,
             );
 
-            // Expand through the real button, then resize to the output size.
             let expanded_out = window.click(Role::Button, "Expand");
             let expanded_size = expanded_out
                 .window_size
@@ -953,13 +1281,12 @@ mod tests {
             let mut expanded_rects: Vec<Rect> = buttons.iter().map(|b| b.rect()).collect();
             for label in [
                 "Now playing",
-                "Midnight City",
-                "M83",
+                "Fixture Track",
+                "Fixture Artist",
                 "Playing",
-                "Demo activity · local state only",
+                "Connected · Fixture",
             ] {
-                let label_rect = window.get(Role::Label, label).rect();
-                expanded_rects.push(label_rect);
+                expanded_rects.push(window.get(Role::Label, label).rect());
             }
             assert_rects_inside_and_disjoint(
                 &format!("expanded scale {scale}"),
@@ -967,8 +1294,13 @@ mod tests {
                 &expanded_rects,
             );
 
-            // Also verify paused labels fit (label text changes from Playing to Paused).
             window.click(Role::Button, "Pause");
+            assert!(window.app.is_playing());
+            peer.emit(
+                Some(sample_track("Fixture Track", "Fixture Artist", false)),
+                None,
+            );
+            window.frame();
             let paused_rects: Vec<Rect> = [
                 window.get(Role::Label, "Paused").rect(),
                 window.get(Role::Button, "Play").rect(),
@@ -984,6 +1316,461 @@ mod tests {
             assert_eq!(idle.window_size, None);
             assert_eq!(idle.window_position, None);
             assert!(!idle.repaint);
+        }
+    }
+
+    #[test]
+    fn connect_is_explicit_idempotent_and_preserves_control_ids() {
+        let (bridge, slots, launches) = capturing_media_bridge();
+        let island = Island::with_media(bridge);
+        let mut window = Harness::with(Setup::new().size(COMPACT_SIZE.0, COMPACT_SIZE.1), island);
+        for _ in 0..4 {
+            window.frame();
+        }
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+        window.move_to((20.0, 30.0));
+        window.advance(Duration::from_millis(300));
+        assert!(window.app.expanded && !window.app.locked);
+        let expanded_size = island_size(true, 1.0);
+        window.resize(expanded_size.0, expanded_size.1);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+
+        let collapse_id = window.get(Role::Button, "Collapse").id;
+        let connect_id = window.get(Role::Button, "Connect").id;
+        let quit_id = window.get(Role::Button, "Quit").id;
+
+        window.click(Role::Button, "Connect");
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_eq!(window.app.media.phase(), MediaPhase::Connecting);
+        let _first_peer = next_peer(&slots);
+
+        window.frame();
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        let play = window.get(Role::Button, "Play");
+        assert!(play.node.is_disabled(), "Play is disabled while connecting");
+        assert_eq!(play.id, connect_id, "Play occupies the Connect slot ID");
+        assert_eq!(window.get(Role::Button, "Collapse").id, collapse_id);
+        assert_eq!(window.get(Role::Button, "Quit").id, quit_id);
+        window.click(Role::Button, "Play");
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+
+        let waker = cpui::Waker::new(|| {});
+        window.app.media.connect(waker.clone());
+        window.app.media.connect(waker);
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert_eq!(window.app.media.phase(), MediaPhase::Connecting);
+    }
+
+    #[test]
+    fn no_session_clears_old_track_disables_play_and_recovers_without_respawn() {
+        let original = sample_track("Old Track", "Old Artist", true);
+        let (mut window, peer) = connected_harness(original.clone());
+        window.click(Role::Button, "Expand");
+        window.resize(EXPANDED_SIZE.0, EXPANDED_SIZE.1);
+
+        peer.emit(None, None);
+        window.frame();
+        assert_eq!(window.app.media.phase(), MediaPhase::Connected);
+        assert!(window.app.media.track().is_none());
+        assert!(window.find(Role::Label, "Old Track").is_none());
+        assert!(window.find(Role::Label, "No session").is_some());
+        let play = window.get(Role::Button, "Play");
+        assert!(play.node.is_disabled());
+        window.click(Role::Button, "Play");
+        assert!(peer.commands().is_empty());
+
+        let recovered = sample_track("Recovered Track", "Recovered Artist", true);
+        peer.emit(Some(recovered.clone()), None);
+        window.frame();
+        assert!(window.find(Role::Label, "Recovered Track").is_some());
+        window.click(Role::Button, "Pause");
+        assert_eq!(peer.commands().len(), 1);
+    }
+
+    #[test]
+    fn permission_and_unavailable_issues_offer_retry_and_never_expose_stderr() {
+        let track = sample_track("Private Real Title", "Real Artist", true);
+        let (mut window, peer) = connected_harness(track.clone());
+        window.click(Role::Button, "Expand");
+        window.resize(EXPANDED_SIZE.0, EXPANDED_SIZE.1);
+        let collapse_id = window.get(Role::Button, "Collapse").id;
+        let quit_id = window.get(Role::Button, "Quit").id;
+
+        peer.emit(None, Some(MediaIssue::PermissionDenied));
+        window.frame();
+        assert!(window.find(Role::Label, "Permission needed").is_some());
+        assert!(
+            window
+                .find(Role::Label, "Automation permission needed")
+                .is_some()
+        );
+        assert!(window.find(Role::Label, "Private Real Title").is_none());
+        let play = window.get(Role::Button, "Play");
+        assert!(play.node.is_disabled());
+        window.click(Role::Button, "Play");
+        assert!(peer.commands().is_empty());
+
+        window.click(Role::Button, "Retry");
+        assert!(matches!(
+            peer.commands().as_slice(),
+            [MediaCommand::Refresh]
+        ));
+        assert_eq!(window.app.media.issue(), Some(MediaIssue::PermissionDenied));
+        assert_eq!(window.get(Role::Button, "Collapse").id, collapse_id);
+        assert_eq!(window.get(Role::Button, "Quit").id, quit_id);
+
+        peer.emit(None, Some(MediaIssue::Unavailable));
+        window.frame();
+        assert!(
+            window
+                .find(Role::Label, "Media temporarily unavailable")
+                .is_some()
+        );
+        assert!(window.get(Role::Button, "Play").node.is_disabled());
+        assert!(window.find(Role::Button, "Retry").is_some());
+        assert!(window.find(Role::Label, "(-1743)").is_none());
+
+        peer.emit(Some(track), None);
+        window.frame();
+        assert!(window.find(Role::Button, "Retry").is_none());
+        assert!(!window.get(Role::Button, "Pause").node.is_disabled());
+        assert_eq!(window.get(Role::Button, "Collapse").id, collapse_id);
+        assert_eq!(window.get(Role::Button, "Quit").id, quit_id);
+    }
+
+    #[test]
+    fn command_failure_keeps_real_state_lock_and_focus() {
+        let track = sample_track("Still Playing", "Real Artist", true);
+        let (mut window, peer) = connected_harness(track.clone());
+        window.click(Role::Button, "Expand");
+        window.resize(EXPANDED_SIZE.0, EXPANDED_SIZE.1);
+        let collapse_id = window.get(Role::Button, "Collapse").id;
+        let quit_id = window.get(Role::Button, "Quit").id;
+
+        window.click(Role::Button, "Pause");
+        assert_eq!(peer.commands().len(), 1);
+        peer.emit(Some(track.clone()), Some(MediaIssue::CommandFailed));
+        window.frame();
+
+        assert!(window.app.is_playing());
+        assert!(!window.get(Role::Button, "Pause").node.is_disabled());
+        assert!(
+            window
+                .find(Role::Label, "Playback command failed")
+                .is_some()
+        );
+        assert!(window.find(Role::Button, "Retry").is_some());
+        assert!(window.app.expanded && window.app.locked);
+        assert_eq!(focused_name(&window).as_deref(), Some("Pause"));
+        assert_eq!(window.get(Role::Button, "Collapse").id, collapse_id);
+        assert_eq!(window.get(Role::Button, "Quit").id, quit_id);
+    }
+
+    #[test]
+    fn channel_disconnect_both_directions_stops_clears_and_reconnects() {
+        let (bridge, slots, launches) = capturing_media_bridge();
+        let mut window = Harness::with(
+            Setup::new().size(COMPACT_SIZE.0, COMPACT_SIZE.1),
+            Island::with_media(bridge),
+        );
+        window.click(Role::Button, "Connect");
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        let mut peer_a = next_peer(&slots);
+        let first_track = sample_track("First Session", "Artist A", true);
+        peer_a.emit(Some(first_track), None);
+        window.frame();
+        assert!(window.find(Role::Label, "First Session").is_some());
+
+        window.click(Role::Button, "Expand");
+        window.resize(EXPANDED_SIZE.0, EXPANDED_SIZE.1);
+        assert!(window.app.expanded && window.app.locked);
+
+        // Worker -> UI direction closes while UI -> worker receiver is still alive.
+        peer_a.snap_tx.take();
+        window.frame();
+        assert_eq!(window.app.media.phase(), MediaPhase::Stopped);
+        assert_eq!(window.app.media.issue(), Some(MediaIssue::WorkerStopped));
+        assert!(window.app.media.track().is_none());
+        assert!(window.find(Role::Label, "First Session").is_none());
+        assert!(window.app.expanded && window.app.locked);
+        assert!(window.find(Role::Button, "Connect").is_some());
+
+        window.click(Role::Button, "Connect");
+        assert_eq!(launches.load(Ordering::SeqCst), 2);
+        let mut peer_b = next_peer(&slots);
+        let second_track = sample_track("Second Session", "Artist B", true);
+        peer_b.emit(Some(second_track), None);
+        window.frame();
+        assert!(window.find(Role::Label, "Second Session").is_some());
+
+        // UI -> worker command send fails while worker -> UI sender is still open.
+        peer_b.cmd_rx.take();
+        window.click(Role::Button, "Pause");
+        assert_eq!(window.app.media.phase(), MediaPhase::Stopped);
+        assert_eq!(window.app.media.issue(), Some(MediaIssue::WorkerStopped));
+        assert!(window.app.media.track().is_none());
+        assert!(window.find(Role::Label, "Second Session").is_none());
+        assert!(window.app.expanded && window.app.locked);
+
+        window.click(Role::Button, "Connect");
+        assert_eq!(launches.load(Ordering::SeqCst), 3);
+        let peer_c = next_peer(&slots);
+        peer_c.emit(Some(sample_track("Third Session", "Artist C", false)), None);
+        window.frame();
+        assert!(window.find(Role::Label, "Third Session").is_some());
+        assert_eq!(window.app.media.phase(), MediaPhase::Connected);
+    }
+
+    fn assert_no_nontrack_playback_labels(window: &Harness<Island>) {
+        assert!(window.app.media.track().is_none());
+        assert_eq!(window.app.playback_state_label(), None);
+        for label in ["Paused", "Playing", "Unknown artist"] {
+            assert!(
+                window.find(Role::Label, label).is_none(),
+                "unexpected {label} label without a track"
+            );
+        }
+    }
+
+    #[test]
+    fn nontrack_states_use_phase_or_issue_text_without_fake_paused_rows() {
+        let (bridge, slots, _) = capturing_media_bridge();
+        let mut window = Harness::with(
+            Setup::new().size(COMPACT_SIZE.0, COMPACT_SIZE.1),
+            Island::with_media(bridge),
+        );
+        window.click(Role::Button, "Expand");
+        window.resize(EXPANDED_SIZE.0, EXPANDED_SIZE.1);
+        window.frame();
+        assert_no_nontrack_playback_labels(&window);
+        assert!(window.find(Role::Label, "Media disconnected").is_some());
+
+        window.click(Role::Button, "Connect");
+        window.frame();
+        assert_eq!(window.app.media.phase(), MediaPhase::Connecting);
+        assert_no_nontrack_playback_labels(&window);
+        assert!(window.find(Role::Label, "Connecting to media").is_some());
+        let mut peer = next_peer(&slots);
+
+        peer.emit(None, Some(MediaIssue::PermissionDenied));
+        window.frame();
+        assert_no_nontrack_playback_labels(&window);
+        assert!(window.find(Role::Label, "Permission needed").is_some());
+        assert!(
+            window
+                .find(Role::Label, "Automation permission needed")
+                .is_some()
+        );
+
+        peer.emit(None, Some(MediaIssue::CommandFailed));
+        window.frame();
+        assert_no_nontrack_playback_labels(&window);
+        assert_eq!(window.app.display_title(), "Command failed");
+        assert_ne!(window.app.compact_status(), "No active session");
+        assert!(
+            window
+                .find(Role::Label, "Playback command failed")
+                .is_some()
+        );
+        assert!(window.find(Role::Button, "Retry").is_some());
+        assert!(window.get(Role::Button, "Play").node.is_disabled());
+
+        window.click(Role::Button, "Collapse");
+        window.resize(COMPACT_SIZE.0, COMPACT_SIZE.1);
+        assert!(window.find(Role::Label, "Command failed").is_some());
+        assert!(window.find(Role::Label, "No active session").is_none());
+        window.click(Role::Button, "Expand");
+        window.resize(EXPANDED_SIZE.0, EXPANDED_SIZE.1);
+        window.click(Role::Button, "Retry");
+        assert!(matches!(
+            peer.commands().as_slice(),
+            [MediaCommand::Refresh]
+        ));
+
+        peer.emit(None, Some(MediaIssue::Unavailable));
+        window.frame();
+        assert_no_nontrack_playback_labels(&window);
+        assert!(
+            window
+                .find(Role::Label, "Media temporarily unavailable")
+                .is_some()
+        );
+
+        peer.emit(None, None);
+        window.frame();
+        assert_no_nontrack_playback_labels(&window);
+        assert!(window.find(Role::Label, "No session").is_some());
+        assert!(
+            window
+                .find(Role::Label, "No active media session")
+                .is_some()
+        );
+
+        peer.snap_tx.take();
+        window.frame();
+        assert_eq!(window.app.media.phase(), MediaPhase::Stopped);
+        assert_no_nontrack_playback_labels(&window);
+        assert!(window.find(Role::Label, "Media stopped").is_some());
+        assert!(window.find(Role::Label, "Media worker stopped").is_some());
+    }
+
+    #[test]
+    fn partial_permission_keeps_real_track_playback_controls_and_retry() {
+        let track = sample_track("Healthy Spotify Track", "Healthy Artist", true);
+        let (mut window, peer) = connected_harness(track.clone());
+        window.click(Role::Button, "Expand");
+        window.resize(EXPANDED_SIZE.0, EXPANDED_SIZE.1);
+
+        peer.emit(Some(track), Some(MediaIssue::PartialPermissionDenied));
+        window.frame();
+        assert!(window.find(Role::Label, "Healthy Spotify Track").is_some());
+        assert!(window.find(Role::Label, "Healthy Artist").is_some());
+        assert!(window.find(Role::Label, "Playing").is_some());
+        assert_eq!(window.app.compact_status(), "Now playing");
+        assert!(window.app.can_control_playback());
+        assert!(window.app.can_retry());
+        assert!(!window.get(Role::Button, "Pause").node.is_disabled());
+        assert!(
+            window
+                .find(Role::Label, "Automation permission needed")
+                .is_some()
+        );
+        assert!(window.find(Role::Button, "Retry").is_some());
+
+        window.click(Role::Button, "Pause");
+        assert!(matches!(
+            peer.commands().as_slice(),
+            [MediaCommand::SetPlaying { playing: false, .. }]
+        ));
+        let paused_track = sample_track("Healthy Spotify Track", "Healthy Artist", false);
+        peer.emit(
+            Some(paused_track),
+            Some(MediaIssue::PartialPermissionDenied),
+        );
+        window.frame();
+        assert!(window.find(Role::Label, "Paused").is_some());
+        assert_eq!(window.app.compact_status(), "Paused");
+        assert!(!window.get(Role::Button, "Play").node.is_disabled());
+
+        window.click(Role::Button, "Retry");
+        assert!(matches!(
+            peer.commands().as_slice(),
+            [MediaCommand::Refresh]
+        ));
+
+        window.click(Role::Button, "Collapse");
+        window.resize(COMPACT_SIZE.0, COMPACT_SIZE.1);
+        assert!(window.find(Role::Label, "Healthy Spotify Track").is_some());
+        assert!(window.find(Role::Label, "Paused").is_some());
+    }
+
+    #[test]
+    fn old_event_sender_after_reconnect_cannot_overwrite_new_ui_track() {
+        let (bridge, slots, _) = capturing_media_bridge();
+        let mut window = Harness::with(
+            Setup::new().size(COMPACT_SIZE.0, COMPACT_SIZE.1),
+            Island::with_media(bridge),
+        );
+        window.click(Role::Button, "Connect");
+        let mut old_peer = next_peer(&slots);
+        old_peer.emit(Some(sample_track("Old session", "Old artist", true)), None);
+        window.frame();
+        assert!(window.find(Role::Label, "Old session").is_some());
+
+        // Drop only the command receiver, retaining the old worker's event sender.
+        old_peer.cmd_rx.take();
+        window.app.media.retry();
+        window.frame();
+        assert_eq!(window.app.media.phase(), MediaPhase::Stopped);
+
+        window.click(Role::Button, "Connect");
+        let new_peer = next_peer(&slots);
+        new_peer.emit(Some(sample_track("New session", "New artist", true)), None);
+        window.frame();
+        assert!(window.find(Role::Label, "New session").is_some());
+
+        let stale_send = old_peer
+            .snap_tx
+            .as_ref()
+            .expect("old sender still held")
+            .send(MediaSnapshot {
+                track: Some(sample_track("Stale old session", "Old artist", true)),
+                issue: None,
+            });
+        assert!(stale_send.is_err(), "old channel receiver was replaced");
+        window.frame();
+        assert!(window.find(Role::Label, "Stale old session").is_none());
+        assert!(window.find(Role::Label, "New session").is_some());
+    }
+
+    #[test]
+    fn long_track_metadata_truncates_and_retry_does_not_overlap_controls() {
+        let long_title = format!("超长曲名-{}", "VeryLongUnbrokenTitleSegment".repeat(24));
+        let long_artist = format!("Artist | {}", "LongArtistNameWithSpaces ".repeat(20));
+        for scale in [1.0, 1.5, 2.0, 2.25] {
+            let track = TrackInfo {
+                title: long_title.clone(),
+                artist: long_artist.clone(),
+                source_label: "A rather long media source label for geometry verification"
+                    .to_owned(),
+                ..sample_track("", "", true)
+            };
+            let (mut window, peer) = connected_harness(track);
+            window.ctx.set_system_text_scale(scale);
+            window.frame();
+            let compact_size = window
+                .output()
+                .window_size
+                .unwrap_or_else(|| island_size(false, scale));
+            window.resize(compact_size.0, compact_size.1);
+
+            let mut compact_rects: Vec<Rect> =
+                window.all(Role::Button).iter().map(|b| b.rect()).collect();
+            let compact_title = window.get(Role::Label, &long_title).rect();
+            assert!(compact_title.w <= compact_size.0 * 0.4);
+            compact_rects.push(compact_title);
+            compact_rects.push(window.get(Role::Label, "Now playing").rect());
+            assert_rects_inside_and_disjoint(
+                &format!("long compact {scale}"),
+                compact_size,
+                &compact_rects,
+            );
+
+            let expanded_out = window.click(Role::Button, "Expand");
+            let expanded_size = expanded_out.window_size.unwrap();
+            window.resize(expanded_size.0, expanded_size.1);
+            peer.emit(
+                Some(TrackInfo {
+                    title: long_title.clone(),
+                    artist: long_artist.clone(),
+                    source_label: "A rather long media source label for geometry verification"
+                        .to_owned(),
+                    ..sample_track("", "", true)
+                }),
+                Some(MediaIssue::CommandFailed),
+            );
+            window.frame();
+
+            let mut rects: Vec<Rect> = window.all(Role::Button).iter().map(|b| b.rect()).collect();
+            for label in [
+                long_title.as_str(),
+                long_artist.as_str(),
+                "Playing",
+                "Playback command failed",
+            ] {
+                rects.push(window.get(Role::Label, label).rect());
+            }
+            let title_rect = window.get(Role::Label, &long_title).rect();
+            assert!(title_rect.w <= expanded_size.0 * 0.75);
+            assert_rects_inside_and_disjoint(
+                &format!("long expanded with Retry {scale}"),
+                expanded_size,
+                &rects,
+            );
+
+            window.click(Role::Button, "Pause");
+            assert_eq!(peer.commands().len(), 1);
         }
     }
 }
