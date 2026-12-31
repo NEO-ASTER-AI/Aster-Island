@@ -605,13 +605,15 @@ mod tests {
             assert!(source.denied_players.is_empty());
             let mut retry_queried = Vec::new();
             let recovered_track = track(denied_player.app_id(), true);
+            let mut paused_healthy = healthy.clone();
+            paused_healthy.playing = false;
             let recovered = source
                 .snapshot_with(|player| {
                     retry_queried.push(player);
                     if player == denied_player {
                         SourceQuery::Track(recovered_track.clone())
                     } else {
-                        SourceQuery::Track(healthy.clone())
+                        SourceQuery::Track(paused_healthy.clone())
                     }
                 })
                 .expect("refresh re-probes both sources");
