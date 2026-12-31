@@ -54,7 +54,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked
 ```
 
-GitHub Actions 在 `windows-latest` 和 `macos-latest` 上执行相同检查、构建 Release 并上传可执行文件。
+GitHub Actions 在 `windows-latest` 和 `macos-26-intel` 上执行相同检查、构建 Release 并上传可执行文件。macOS 原生 CI 当前覆盖 x86_64；ARM64 另做交叉编译检查，不能据此宣称 ARM 原生验证已通过。
 
 ## 文档
 
